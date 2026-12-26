@@ -1,3 +1,5 @@
+import html as html_lib
+
 import litellm
 import spacy
 from rapidfuzz import process, fuzz
@@ -19,11 +21,10 @@ try:
 except Exception as e:
     tool = None
 
-# Sample DB, in reality load from request or DB file
-character_db = {
-    "John Doe": ["Jon Doe", "John", "John Do", "Jhon Doe"],
-    "Alice": ["Alic", "Alise", "Alica"]
-}
+# Used when a request carries no character DB. Must stay empty: any sample names here
+# get fuzzy-matched into every novel (e.g. "Alicia" -> "Alice", "John" -> "John Doe").
+# Expected shape: {"Primary Name": ["alias", "misspelling", ...]}
+character_db = {}
 
 def correct_character_names(text: str, char_db: dict) -> str:
     if not char_db:
@@ -65,9 +66,9 @@ def grammar_check(text: str) -> str:
         pass # Silently fallback to original text on rate limit
     return text
 
-def llm_proofread(text: str, api_key: str, model_name: str, base_url: str = None, char_db: dict = None, lore_db: dict = None) -> str:
+def llm_proofread(text: str, api_key: str, model_name: str, base_url: str = None, char_db: dict = None, lore_db: dict = None) -> tuple[str, dict]:
     if not api_key or not model_name:
-        return text
+        return text, {}
         
     char_str = f"\nCharacter DB (Names/Aliases/Genders): {char_db}" if char_db else ""
     lore_str = f"\nLore/Glossary DB (Strict Translation Terms): {lore_db}" if lore_db else ""
@@ -103,7 +104,7 @@ Text:
         response = litellm.completion(**kwargs)
         result = response.choices[0].message.content.strip()
         new_terms = {}
-        if "[NEW_TERMS]" in result and "[/NEW_TERMS]" in result:
+        if "[NEW_TERMS]" in result:  # the closing tag is sometimes missing
             parts = result.split("[NEW_TERMS]")
             text_part = parts[0].strip()
             terms_part = parts[1].split("[/NEW_TERMS]")[0].strip()
@@ -209,6 +210,7 @@ def process_chapter_html(html: str, char_db: dict, enable_grammar: bool = False,
         for line in chunk.split('\n'):
             line = line.strip()
             if line:
-                final_html_parts.append(f"<p>{line}</p>")
+                # line is plain text: escape it, or "<System Alert>" style messages vanish as unknown tags
+                final_html_parts.append(f"<p>{html_lib.escape(line, quote=False)}</p>")
                 
     yield f"<div class='chapter-content'>{''.join(final_html_parts)}</div>"

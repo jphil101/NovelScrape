@@ -40,6 +40,9 @@ const openDB = () => {
     });
 };
 
+// Older backends returned these placeholders as if they were chapters, and they got cached.
+const isPlaceholder = (data) => /^<p>(Content not found|No text found)\.<\/p>$|<p>(Content not found|No text found)\.<\/p><\/div>$/.test(data?.content_html || '');
+
 const saveChapter = async (url, data) => {
     const db = await openDB();
     const tx = db.transaction('chapters', 'readwrite');
@@ -51,13 +54,72 @@ const getChapter = async (url) => {
     return new Promise((resolve) => {
         const tx = db.transaction('chapters', 'readonly');
         const req = tx.objectStore('chapters').get(url);
-        req.onsuccess = () => resolve(req.result ? req.result.data : null);
+        req.onsuccess = () => resolve(req.result && !isPlaceholder(req.result.data) ? req.result.data : null);
+        req.onerror = () => resolve(null);
     });
+};
+
+// The server could not be reached (as opposed to the server answering with an error).
+class BackendUnreachableError extends Error {}
+
+// Longest silence we accept from the backend. A single LLM chunk may take up to 120s.
+const STREAM_IDLE_MS = 150000;
+
+// POST to /api/scrape and read the event stream. Resolves with the chapter.
+// A connection that dies without closing (WiFi/Tailscale drop) would otherwise hang forever.
+const streamScrape = async (baseUrl, payload, { signal, onStatus, onNewTerms }) => {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (signal?.aborted) abort();
+    signal?.addEventListener('abort', abort);
+    let idleTimer;
+    const touch = () => { clearTimeout(idleTimer); idleTimer = setTimeout(abort, STREAM_IDLE_MS); };
+    const reach = async (promise) => {
+        try { return await promise; }
+        catch { throw new BackendUnreachableError('Lost connection to the backend.'); }
+    };
+
+    try {
+        touch();
+        const response = await reach(fetch(`${baseUrl}/api/scrape`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: controller.signal
+        }));
+        if (!response.ok) throw new Error(`Backend returned an error (HTTP ${response.status}).`);
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        while (true) {
+            const { done, value } = await reach(reader.read());
+            if (done) break;
+            touch();
+            buffer += decoder.decode(value, { stream: true });
+            const events = buffer.split('\n\n');
+            buffer = events.pop();
+            for (const event of events) {
+                if (!event.startsWith('data: ')) continue;
+                const msg = JSON.parse(event.substring(6));
+                if (msg.error) throw new Error(msg.error);
+                if (msg.new_terms) onNewTerms?.(msg.new_terms);
+                else if (msg.status === 'Done') return msg.result;
+                else onStatus?.(msg.status);
+            }
+        }
+        throw new BackendUnreachableError('The backend closed the connection before the chapter was finished.');
+    } finally {
+        clearTimeout(idleTimer);
+        signal?.removeEventListener('abort', abort);
+        abort(); // releases the connection
+    }
 };
 
 function App() {
   const [url, setUrl] = useLocalStorage('nexus_url', 'https://novelbin.com/b/childhood-friend-of-the-zenith#tab-chapters-title');
   const [chapterData, setChapterData] = useState(null);
+  const [loadedUrl, setLoadedUrl] = useState(null); // key of the chapter on screen; the URL box may differ
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState(null);
@@ -112,33 +174,47 @@ function App() {
   const [backendOnline, setBackendOnline] = useState(true);
   const checkingHealthRef = useRef(false);
   const fetchFailedRef = useRef(false);
+  const fetchChapterRef = useRef(null);
+
+  const failedHealthChecksRef = useRef(0);
+  const streamAbortRef = useRef(new AbortController());
+  const requestIdRef = useRef(0);
+  const inFlightRef = useRef(new Map());
+  const failedUrlRef = useRef(null);
 
   const checkHealth = async () => {
     if (checkingHealthRef.current) return;
     checkingHealthRef.current = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    let online;
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
       const res = await fetch(`${apiUrl.replace(/\/+$/, '')}/api/health?t=${Date.now()}`, {
         method: 'GET',
         signal: controller.signal,
         cache: 'no-store'
       });
-      clearTimeout(timeoutId);
-      if (res.ok) {
-        setBackendOnline(true);
-        if (fetchFailedRef.current) {
-          fetchFailedRef.current = false;
-          setError(null);
-          fetchChapter(urlRef.current);
-        }
-      } else {
-        setBackendOnline(false);
-      }
-    } catch (e) {
-      setBackendOnline(false);
+      online = res.ok;
+    } catch {
+      online = false;
     } finally {
+      clearTimeout(timeoutId);
       checkingHealthRef.current = false;
+    }
+
+    setBackendOnline(online);
+    if (online) {
+      failedHealthChecksRef.current = 0;
+      if (fetchFailedRef.current) {
+        // Retry the chapter that failed, which is not necessarily the one in the URL box
+        fetchFailedRef.current = false;
+        fetchChapterRef.current(failedUrlRef.current || urlRef.current);
+      }
+    } else if (++failedHealthChecksRef.current === 3) {
+      // Requests that were in flight when the link dropped never finish by themselves. They keep the
+      // browser's few connections to this host busy, so even the health check can't get through.
+      streamAbortRef.current.abort();
+      streamAbortRef.current = new AbortController();
     }
   };
 
@@ -179,125 +255,83 @@ function App() {
     
     prefetchingRef.current = targetUrl;
     try {
-        const response = await fetch(`${apiUrl.replace(/\/+$/, '')}/api/scrape`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ 
-            url: targetUrl,
-            db: Object.keys(charDb).length > 0 ? charDb : null,
-            lore_db: Object.keys(loreDb).length > 0 ? loreDb : null,
-            enable_grammar: enableGrammar,
-            llm_config: { enabled: llmEnabled, api_key: llmApiKey, model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}`, sentences_per_chunk: parseInt(llmChunkSize) || 5, use_pro_key: useProKey }
-          })
-        });
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-        let finalData = null;
-        let isDone = false;
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n\n');
-            buffer = lines.pop(); 
-            for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                    const msg = JSON.parse(line.substring(6));
-                    if (msg.new_terms) {
-                        setLoreDb(prev => ({...prev, ...msg.new_terms}));
-                    } else if (msg.status === 'Done') {
-                        finalData = msg.result;
-                        isDone = true;
-                    }
-                }
-            }
-            if (isDone) {
-                reader.cancel();
-                break;
-            }
-        }
-        if (finalData) await saveChapter(targetUrl, finalData);
-    } catch(e) { console.error("Prefetch error:", e); }
+        await saveChapter(targetUrl, await requestChapter(targetUrl));
+    } catch(e) {
+        if (e instanceof BackendUnreachableError) prefetchingRef.current = null; // allow another try once back online
+        console.error("Prefetch error:", e);
+    }
   };
 
-  const fetchChapter = async (targetUrl) => {
+  // Opening a chapter that is already being prefetched joins that download instead of paying for a second one
+  const requestChapter = (targetUrl, onStatus) => {
+    const running = inFlightRef.current.get(targetUrl);
+    if (running) {
+      running.listeners.add(onStatus);
+      return running.promise;
+    }
+    const listeners = new Set([onStatus]);
+    const promise = startRequest(targetUrl, (status) => listeners.forEach(fn => fn?.(status)))
+      .finally(() => inFlightRef.current.delete(targetUrl));
+    inFlightRef.current.set(targetUrl, { promise, listeners });
+    return promise;
+  };
+
+  const startRequest = (targetUrl, onStatus) => streamScrape(apiUrl.replace(/\/+$/, ''), {
+    url: targetUrl,
+    db: Object.keys(charDb).length > 0 ? charDb : null,
+    lore_db: Object.keys(loreDb).length > 0 ? loreDb : null,
+    enable_grammar: enableGrammar,
+    llm_config: {
+      enabled: llmEnabled,
+      api_key: llmApiKey,
+      model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}`,
+      sentences_per_chunk: parseInt(llmChunkSize) || 5,
+      use_pro_key: llmEnabled && useProKey
+    }
+  }, {
+    signal: streamAbortRef.current.signal,
+    onStatus,
+    onNewTerms: (terms) => setLoreDb(prev => ({ ...prev, ...terms }))
+  });
+
+  // forceReload skips the saved copy, e.g. after changing LLM/grammar settings or a bad scrape
+  const fetchChapter = async (targetUrl, { forceReload = false } = {}) => {
     if (!targetUrl) return;
+    const requestId = ++requestIdRef.current;
+    const isLatest = () => requestId === requestIdRef.current;
     setLoading(true);
     setStatusMessage('Fetching from local database...');
     setError(null);
+    fetchFailedRef.current = false;
+    failedUrlRef.current = null;
     try {
-      let data = await getChapter(targetUrl);
+      let data = forceReload ? null : await getChapter(targetUrl);
       if (!data) {
-          const response = await fetch(`${apiUrl.replace(/\/+$/, '')}/api/scrape`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ 
-              url: targetUrl,
-              db: Object.keys(charDb).length > 0 ? charDb : null,
-              lore_db: Object.keys(loreDb).length > 0 ? loreDb : null,
-              enable_grammar: enableGrammar,
-              llm_config: {
-                enabled: llmEnabled,
-                api_key: llmApiKey,
-                model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}`,
-                sentences_per_chunk: parseInt(llmChunkSize) || 5,
-                use_pro_key: useProKey
-              }
-            })
-          });
-          
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder('utf-8');
-          let buffer = '';
-          
-          while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
-              
-              const lines = buffer.split('\n\n');
-              buffer = lines.pop(); 
-              
-              let isDone = false;
-              for (const line of lines) {
-                  if (line.startsWith('data: ')) {
-                      const msg = JSON.parse(line.substring(6));
-                      if (msg.error) throw new Error(msg.error);
-                      if (msg.new_terms) {
-                          setLoreDb(prev => ({...prev, ...msg.new_terms}));
-                      } else if (msg.status === 'Done') {
-                          data = msg.result;
-                          isDone = true;
-                      } else {
-                          setStatusMessage(msg.status);
-                      }
-                  }
-              }
-              if (isDone) {
-                  reader.cancel();
-                  break;
-              }
-          }
-          
-          if (!data) throw new Error('Stream ended prematurely');
+          data = await (forceReload ? startRequest : requestChapter)(targetUrl, (status) => { if (isLatest()) setStatusMessage(status); });
           await saveChapter(targetUrl, data);
       }
-      
+      if (!isLatest()) return; // the user has already moved on to another chapter
+
       setUrl(targetUrl);
+      setLoadedUrl(targetUrl);
       setChapterData(data);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
+      if (!isLatest()) return;
       setError(err.message);
-      if (err.message.includes('fetch') || err.message.includes('Network') || err.message.includes('Failed')) {
+      failedUrlRef.current = targetUrl;
+      if (err instanceof BackendUnreachableError) {
         fetchFailedRef.current = true;
         setBackendOnline(false);
       }
     } finally {
-      setLoading(false);
-      setStatusMessage('');
+      if (isLatest()) {
+        setLoading(false);
+        setStatusMessage('');
+      }
     }
   };
+  useEffect(() => { fetchChapterRef.current = fetchChapter; });
   
   const fetchToc = async (targetUrl) => {
     if (!targetUrl) return;
@@ -325,59 +359,37 @@ function App() {
     abortFlagRef.current = false;
     setScrapeProgress({ current: 0, total: toc.chapters.length, active: true, message: 'Starting bulk scrape...' });
     
+    let failed = 0;
+    let stopReason = '';
     for (let i = 0; i < toc.chapters.length; i++) {
-        if (i > 0 && abortFlagRef.current) {
-             break; // allow abort logic
+        if (abortFlagRef.current) {
+             stopReason = `Paused at ${i} of ${toc.chapters.length}. Press Bulk Scrape to continue.`;
+             break;
         }
         const chapUrl = toc.chapters[i].url;
-        let existing = await getChapter(chapUrl);
-        if (!existing) {
+        if (!(await getChapter(chapUrl))) {
            try {
-             const response = await fetch(`${apiUrl.replace(/\/+$/, '')}/api/scrape`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ url: chapUrl, db: Object.keys(charDb).length > 0 ? charDb : null, lore_db: Object.keys(loreDb).length > 0 ? loreDb : null, enable_grammar: enableGrammar, llm_config: { enabled: llmEnabled, api_key: llmApiKey, model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}`, sentences_per_chunk: parseInt(llmChunkSize) || 5, use_pro_key: useProKey } })
-             });
-             
-             const reader = response.body.getReader();
-             const decoder = new TextDecoder('utf-8');
-             let buffer = '';
-             let data = null;
-             
-             let isDone = false;
-             while (true) {
-                 const { done, value } = await reader.read();
-                 if (done) break;
-                 buffer += decoder.decode(value, { stream: true });
-                 const lines = buffer.split('\n\n');
-                 buffer = lines.pop(); 
-                 
-                 for (const line of lines) {
-                     if (line.startsWith('data: ')) {
-                         const msg = JSON.parse(line.substring(6));
-                         if (msg.new_terms) {
-                             setLoreDb(prev => ({...prev, ...msg.new_terms}));
-                         } else if (msg.status === 'Done') {
-                             data = msg.result;
-                             isDone = true;
-                         } else if (!msg.error) {
-                             setScrapeProgress(prev => ({ ...prev, message: `Chapter ${i+1}: ${msg.status}` }));
-                         }
-                     }
-                 }
-                 if (isDone) {
-                     reader.cancel();
-                     break;
-                 }
-             }
-             if (data) await saveChapter(chapUrl, data);
+             const data = await requestChapter(chapUrl, (status) => setScrapeProgress(prev => ({ ...prev, message: `Chapter ${i+1}: ${status}` })));
+             await saveChapter(chapUrl, data);
              // Let GC run to prevent browser freeze
              await new Promise(r => setTimeout(r, 200));
-           } catch(e) {}
+           } catch (e) {
+             if (e instanceof BackendUnreachableError) {
+               stopReason = `Stopped at ${i} of ${toc.chapters.length}: backend offline. Press Bulk Scrape to continue.`;
+               break;
+             }
+             failed++;
+             console.error(`Bulk scrape failed for ${chapUrl}:`, e);
+           }
         }
         setScrapeProgress(prev => ({ ...prev, current: i + 1 }));
     }
-    setScrapeProgress(prev => ({ ...prev, active: false, message: '' }));
+    if (!stopReason) {
+        stopReason = failed
+          ? `${toc.chapters.length - failed} chapters saved, ${failed} failed. Press Bulk Scrape to retry them.`
+          : `All ${toc.chapters.length} chapters saved.`;
+    }
+    setScrapeProgress(prev => ({ ...prev, active: false, message: stopReason }));
   };
 
   const handleNext = () => {
@@ -472,6 +484,9 @@ function App() {
           <button className="toc-close" onClick={() => setShowToc(false)}>&times;</button>
         </div>
         
+        {!scrapeProgress.active && scrapeProgress.message && (
+          <div role="status" style={{ marginBottom: '1rem', fontSize: '0.85rem' }}>{scrapeProgress.message}</div>
+        )}
         {scrapeProgress.active && (
           <div style={{ marginBottom: '1rem' }}>
             <div className="progress-container">
@@ -675,7 +690,7 @@ function App() {
                 onClick={async () => {
                   const url = document.getElementById('wiki-url').value;
                   if (!url) return;
-                  if (!llmEnabled || !llmApiKey) {
+                  if (!llmEnabled || !(llmApiKey || useProKey)) {
                     alert('LLM API Key is required to extract character aliases.');
                     return;
                   }
@@ -684,7 +699,7 @@ function App() {
                     const res = await fetch(`${apiUrl.replace(/\/+$/, '')}/api/character-db`, {
                       method: 'POST',
                       headers: {'Content-Type': 'application/json'},
-                      body: JSON.stringify({ url, llm_config: { api_key: llmApiKey, model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}` } })
+                      body: JSON.stringify({ url, llm_config: { api_key: llmApiKey, model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}`, use_pro_key: useProKey } })
                     });
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.detail);
@@ -721,7 +736,7 @@ function App() {
                     alert('Please load a chapter URL first!');
                     return;
                   }
-                  if (!llmEnabled || !llmApiKey) {
+                  if (!llmEnabled || !(llmApiKey || useProKey)) {
                     alert('LLM API Key is required to extract lore.');
                     return;
                   }
@@ -797,6 +812,7 @@ function App() {
           <div style={{ color: '#ef4444', textAlign: 'center', padding: '2rem' }}>
             <h2>Error Loading Chapter</h2>
             <p>{error}</p>
+            <button className="btn" style={{ margin: '1rem auto 0' }} onClick={() => fetchChapter(failedUrlRef.current || url)}>Try Again</button>
           </div>
         )}
 
@@ -804,6 +820,9 @@ function App() {
           <div className="animate-fade-in">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '1rem', margin: '0 auto 2rem auto', maxWidth: '80%' }}>
                 <h1 className="chapter-title" style={{ marginBottom: 0, textAlign: 'center' }}>{chapterData.title}</h1>
+                <button className="btn" style={{ padding: '0.5rem', flexShrink: 0 }} onClick={() => fetchChapter(loadedUrl, { forceReload: true })} title="Download this chapter again with the current settings" aria-label="Reload chapter">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>
+                </button>
                 <button className="btn" style={{ padding: '0.5rem', flexShrink: 0 }} onClick={() => {
                     const exists = bookmarks.find(b => b.url === chapterData.url);
                     if (exists) {

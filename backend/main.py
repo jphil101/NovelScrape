@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 from bs4 import BeautifulSoup
+from urllib.parse import urljoin
 from scraper import scrape_url
 from nlp import process_chapter_html, character_db
 
@@ -71,7 +72,10 @@ def scrape_and_process(req: ScrapeRequest):
                         
             yield f"data: {json.dumps({'status': 'Done', 'progress': 100, 'result': data})}\n\n"
         except GeneratorExit:
-            cancel_event.set()
+            raise
+        except Exception as e:
+            print(f"Processing error for {req.url}: {e!r}")
+            yield f"data: {json.dumps({'error': f'Could not process this chapter: {e}'})}\n\n"
         finally:
             cancel_event.set()
 
@@ -128,9 +132,15 @@ def get_toc(req: ScrapeRequest):
         else:
             # Fallback for generic sites
             chapters = []
+            seen = set()
             for a in soup.find_all('a'):
                 if a.has_attr('href') and 'chapter' in a['href'].lower():
-                    chapters.append({"title": a.text.strip(), "url": a['href']})
+                    chap_url = urljoin(req.url, a['href'])
+                    if not chap_url.startswith('http') or chap_url in seen:
+                        continue
+                    seen.add(chap_url)
+                    chap_title = a.text.strip() or chap_url.rstrip('/').split('/')[-1].replace('-', ' ').title()
+                    chapters.append({"title": chap_title, "url": chap_url})
             return {"novel_title": "Novel", "chapters": chapters}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
