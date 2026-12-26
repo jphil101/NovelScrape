@@ -22,6 +22,16 @@ function useLocalStorage(key, initialValue) {
   return [value, setValue];
 }
 
+// Suggested model per provider; the model box stays free text
+const LLM_PROVIDERS = {
+  openai: { name: 'OpenAI', model: 'gpt-6-luna' },
+  anthropic: { name: 'Claude (Anthropic)', model: 'claude-opus-5-6' },
+  gemini: { name: 'Google Gemini', model: 'gemini-flash-lite-latest' },
+  openrouter: { name: 'OpenRouter', model: 'openai/gpt-oss-120b' },
+  ollama: { name: 'Ollama', model: '' },
+  nvidia_nim: { name: 'NVIDIA NIM', model: 'openai/gpt-oss-120b' }
+};
+
 let cachedDB = null;
 
 const openDB = () => {
@@ -149,7 +159,7 @@ function App() {
   const [llmProvider, setLlmProvider] = useLocalStorage('nexus_llmProvider', 'openai');
   const [llmApiKey, setLlmApiKey] = useLocalStorage('nexus_llmApiKey', '');
   const [useProKey, setUseProKey] = useLocalStorage('nexus_useProKey', false);
-  const [llmModel, setLlmModel] = useLocalStorage('nexus_llmModel', 'gpt-3.5-turbo');
+  const [llmModel, setLlmModel] = useLocalStorage('nexus_llmModel', LLM_PROVIDERS.openai.model);
   const [llmChunkSize, setLlmChunkSize] = useLocalStorage('nexus_llmChunkSize', 30);
   const getDefaultApiUrl = () => {
     if (import.meta.env.VITE_API_URL) return import.meta.env.VITE_API_URL;
@@ -276,6 +286,15 @@ function App() {
     return promise;
   };
 
+  const modelName = llmModel.trim() || LLM_PROVIDERS[llmProvider]?.model || '';
+  const fullModel = llmProvider === 'openai' && modelName.includes('/') ? modelName : `${llmProvider}/${modelName}`;
+  const llmReady = llmEnabled && (llmApiKey || useProKey || llmProvider === 'ollama');
+
+  // Earlier versions stored this model as the default for every provider
+  useEffect(() => {
+    if (llmModel === 'gpt-3.5-turbo') setLlmModel(LLM_PROVIDERS[llmProvider]?.model ?? '');
+  }, []); // Run only on mount
+
   const startRequest = (targetUrl, onStatus) => streamScrape(apiUrl.replace(/\/+$/, ''), {
     url: targetUrl,
     db: Object.keys(charDb).length > 0 ? charDb : null,
@@ -284,7 +303,7 @@ function App() {
     llm_config: {
       enabled: llmEnabled,
       api_key: llmApiKey,
-      model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}`,
+      model: fullModel,
       sentences_per_chunk: parseInt(llmChunkSize) || 5,
       use_pro_key: llmEnabled && useProKey
     }
@@ -447,7 +466,7 @@ function App() {
         </div>
       )}
       <nav className="navbar glass-panel" style={{ borderRadius: 0, borderTop: 'none', borderLeft: 'none', borderRight: 'none' }}>
-        <button className="controls-toggle" onClick={() => setShowToc(true)}>
+        <button className="controls-toggle" onClick={() => setShowToc(true)} title="Chapter list" aria-label="Chapter list">
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
         </button>
         <div className="nav-brand" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -465,13 +484,13 @@ function App() {
           />
         </div>
         <div style={{ display: 'flex', gap: '0.5rem' }}>
-          <button className="controls-toggle" onClick={() => setShowSearch(!showSearch)}>
+          <button className="controls-toggle" onClick={() => setShowSearch(!showSearch)} title="Open a URL" aria-label="Open a URL">
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
           </button>
-          <button className="controls-toggle" onClick={() => setShowBookmarks(!showBookmarks)}>
+          <button className="controls-toggle" onClick={() => setShowBookmarks(!showBookmarks)} title="Bookmarks" aria-label="Bookmarks">
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
           </button>
-          <button className="controls-toggle" onClick={() => setShowSettings(!showSettings)}>
+          <button className="controls-toggle" onClick={() => setShowSettings(!showSettings)} title="Settings" aria-label="Settings">
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
           </button>
         </div>
@@ -481,7 +500,7 @@ function App() {
       <div className={`toc-sidebar glass-panel ${showToc ? 'open' : ''}`} style={{ borderRadius: 0 }}>
         <div className="toc-header">
           <h2 style={{ fontSize: '1.2rem', fontFamily: 'Outfit, sans-serif' }}>{toc ? toc.novel_title : 'Table of Contents'}</h2>
-          <button className="toc-close" onClick={() => setShowToc(false)}>&times;</button>
+          <button className="toc-close" onClick={() => setShowToc(false)} aria-label="Close">&times;</button>
         </div>
         
         {!scrapeProgress.active && scrapeProgress.message && (
@@ -529,7 +548,7 @@ function App() {
       <div className={`toc-sidebar glass-panel ${showBookmarks ? 'open' : ''}`} style={{ borderRadius: 0, right: 0, left: 'auto', transform: showBookmarks ? 'translateX(0)' : 'translateX(100%)' }}>
         <div className="toc-header">
           <h2 style={{ fontSize: '1.2rem', fontFamily: 'Outfit, sans-serif' }}>Bookmarks</h2>
-          <button className="toc-close" onClick={() => setShowBookmarks(false)}>&times;</button>
+          <button className="toc-close" onClick={() => setShowBookmarks(false)} aria-label="Close">&times;</button>
         </div>
         <ul className="toc-list">
           {bookmarks.length === 0 && <p style={{opacity: 0.7, fontSize: '0.9rem'}}>No bookmarks yet.</p>}
@@ -628,19 +647,18 @@ function App() {
                     <select 
                       className="url-input" 
                       value={llmProvider} 
-                      onChange={(e) => setLlmProvider(e.target.value)}
+                      aria-label="AI provider"
+                      onChange={(e) => {
+                        setLlmProvider(e.target.value);
+                        setLlmModel(LLM_PROVIDERS[e.target.value].model); // model names differ between providers
+                      }}
                       style={{ padding: '0.5rem', fontSize: '0.875rem', borderRadius: '8px' }}
                     >
-                      <option value="openai">OpenAI</option>
-                      <option value="anthropic">Claude (Anthropic)</option>
-                      <option value="gemini">Google Gemini</option>
-                      <option value="openrouter">OpenRouter</option>
-                      <option value="ollama">Ollama</option>
-                      <option value="nvidia_nim">NVIDIA NIM</option>
+                      {Object.entries(LLM_PROVIDERS).map(([id, p]) => <option key={id} value={id}>{p.name}</option>)}
                     </select>
                     <input 
                       type="text" 
-                      placeholder="Model (e.g. gpt-4o, claude-3)" 
+                      placeholder={`Model (${LLM_PROVIDERS[llmProvider]?.model || 'name shown by "ollama list"'})`} 
                       className="url-input" 
                       value={llmModel}
                       onChange={(e) => setLlmModel(e.target.value)}
@@ -648,7 +666,7 @@ function App() {
                     />
                     <input 
                       type="password" 
-                      placeholder="API Key" 
+                      placeholder={llmProvider === 'ollama' ? 'API Key (not needed)' : 'API Key'} 
                       className="url-input" 
                       value={llmApiKey}
                       onChange={(e) => setLlmApiKey(e.target.value)}
@@ -690,7 +708,7 @@ function App() {
                 onClick={async () => {
                   const url = document.getElementById('wiki-url').value;
                   if (!url) return;
-                  if (!llmEnabled || !(llmApiKey || useProKey)) {
+                  if (!llmReady) {
                     alert('LLM API Key is required to extract character aliases.');
                     return;
                   }
@@ -699,7 +717,7 @@ function App() {
                     const res = await fetch(`${apiUrl.replace(/\/+$/, '')}/api/character-db`, {
                       method: 'POST',
                       headers: {'Content-Type': 'application/json'},
-                      body: JSON.stringify({ url, llm_config: { api_key: llmApiKey, model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}`, use_pro_key: useProKey } })
+                      body: JSON.stringify({ url, llm_config: { api_key: llmApiKey, model: fullModel, use_pro_key: useProKey } })
                     });
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.detail);
@@ -736,7 +754,7 @@ function App() {
                     alert('Please load a chapter URL first!');
                     return;
                   }
-                  if (!llmEnabled || !(llmApiKey || useProKey)) {
+                  if (!llmReady) {
                     alert('LLM API Key is required to extract lore.');
                     return;
                   }
@@ -745,7 +763,7 @@ function App() {
                     const res = await fetch(`${apiUrl.replace(/\/+$/, '')}/api/extract-lore`, {
                       method: 'POST',
                       headers: {'Content-Type': 'application/json'},
-                      body: JSON.stringify({ url, llm_config: { api_key: llmApiKey, model: llmProvider === 'openai' ? llmModel : `${llmProvider}/${llmModel}`, use_pro_key: useProKey } })
+                      body: JSON.stringify({ url, llm_config: { api_key: llmApiKey, model: fullModel, use_pro_key: useProKey } })
                     });
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.detail);
@@ -834,6 +852,11 @@ function App() {
                     <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill={bookmarks.find(b => b.url === chapterData.url) ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
                 </button>
             </div>
+            {chapterData.warning && (
+              <p role="status" style={{ maxWidth: '80%', margin: '0 auto 1.5rem', padding: '0.75rem 1rem', borderRadius: '8px', border: '1px solid #f59e0b', fontSize: '0.875rem' }}>
+                {chapterData.warning} After fixing it in the settings, press the reload button above.
+              </p>
+            )}
             <div 
               className="chapter-content"
               dangerouslySetInnerHTML={{ __html: chapterData.content_html }} 

@@ -66,10 +66,30 @@ def grammar_check(text: str) -> str:
         pass # Silently fallback to original text on rate limit
     return text
 
+DEFAULT_LLM_MODEL = "openai/gpt-6-luna"
+
+def llm_problem(llm_config: dict = None):
+    """Why the LLM cannot be used although it is switched on, or None."""
+    if llm_config.get('api_key') or str(llm_config.get('model', '')).startswith('ollama'):  # Ollama runs locally, without a key
+        return None
+    if llm_config.get('use_pro_key'):
+        return "the server has no API key of its own"
+    return "no API key is entered in the settings"
+
+def describe_llm_error(e: Exception, model_name: str) -> str:
+    kind = type(e).__name__
+    if kind in ("AuthenticationError", "PermissionDeniedError"):
+        return "the API key was rejected"
+    if kind == "NotFoundError":
+        return f"the model '{model_name}' was not found"
+    if kind == "RateLimitError":
+        return "the provider's rate limit or credit is used up"
+    if kind in ("Timeout", "APITimeoutError"):
+        return "the provider did not answer in time"
+    return " ".join(str(e).split())[:200] or kind
+
 def llm_proofread(text: str, api_key: str, model_name: str, base_url: str = None, char_db: dict = None, lore_db: dict = None) -> tuple[str, dict]:
-    if not api_key or not model_name:
-        return text, {}
-        
+    """Returns the corrected text and new glossary terms. Raises when there is no usable answer."""
     char_str = f"\nCharacter DB (Names/Aliases/Genders): {char_db}" if char_db else ""
     lore_str = f"\nLore/Glossary DB (Strict Translation Terms): {lore_db}" if lore_db else ""
 
@@ -94,29 +114,29 @@ Text:
     kwargs = {
         "model": model_name,
         "messages": [{"role": "user", "content": prompt}],
-        "api_key": api_key,
+        "api_key": api_key or None,
         "timeout": 120,
     }
     if base_url:
         kwargs["api_base"] = base_url
         
-    try:
-        response = litellm.completion(**kwargs)
-        result = response.choices[0].message.content.strip()
-        new_terms = {}
-        if "[NEW_TERMS]" in result:  # the closing tag is sometimes missing
-            parts = result.split("[NEW_TERMS]")
-            text_part = parts[0].strip()
-            terms_part = parts[1].split("[/NEW_TERMS]")[0].strip()
-            for line in terms_part.split('\n'):
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    new_terms[k.strip()] = v.strip()
-            return text_part, new_terms
-        return result, {}
-    except Exception as e:
-        print(f"LLM Fallback error: {e}")
-    return text, {}
+    response = litellm.completion(**kwargs)
+    choice = response.choices[0]
+    if choice.finish_reason == "length":
+        raise ValueError("the answer was cut off; use fewer sentences per chunk")
+    result = (choice.message.content or "").strip()
+    new_terms = {}
+    if "[NEW_TERMS]" in result:  # the closing tag is sometimes missing
+        parts = result.split("[NEW_TERMS]")
+        result = parts[0].strip()
+        terms_part = parts[1].split("[/NEW_TERMS]")[0].strip()
+        for line in terms_part.split('\n'):
+            if ":" in line:
+                k, v = line.split(":", 1)
+                new_terms[k.strip()] = v.strip()
+    if not result:
+        raise ValueError("the model returned an empty answer")
+    return result, new_terms
 
 import concurrent.futures
 
@@ -151,6 +171,13 @@ def process_chapter_html(html: str, char_db: dict, enable_grammar: bool = False,
         yield str(soup)
         return
         
+    use_llm = bool(llm_config and llm_config.get('enabled'))
+    problem = llm_problem(llm_config) if use_llm else None
+    if problem:
+        use_llm = False
+        yield {"warning": f"AI proofreading was skipped: {problem}."}
+    llm_errors = []
+
     def _process_single(i, original_text):
         if cancel_event and cancel_event.is_set():
             return i, original_text, {}
@@ -158,21 +185,26 @@ def process_chapter_html(html: str, char_db: dict, enable_grammar: bool = False,
         new_terms = {}
         if enable_grammar:
             text = grammar_check(text)
-        if llm_config and llm_config.get('enabled') and llm_config.get('api_key'):
-            text, new_terms = llm_proofread(
-                text, 
-                api_key=llm_config['api_key'], 
-                model_name=llm_config.get('model', 'openai/gpt-3.5-turbo'),
-                base_url=llm_config.get('base_url'),
-                char_db=char_db,
-                lore_db=lore_db
-            )
+        if use_llm:
+            model_name = llm_config.get('model') or DEFAULT_LLM_MODEL
+            try:
+                text, new_terms = llm_proofread(
+                    text, 
+                    api_key=llm_config.get('api_key'), 
+                    model_name=model_name,
+                    base_url=llm_config.get('base_url'),
+                    char_db=char_db,
+                    lore_db=lore_db
+                )
+            except Exception as e:
+                print(f"LLM error, keeping the original text: {e}")
+                llm_errors.append(describe_llm_error(e, model_name))
         return i, text, new_terms
         
     results = list(chunks)
     
     # Process chunks
-    if enable_grammar or (llm_config and llm_config.get('enabled')):
+    if enable_grammar or use_llm:
         max_workers = 4 
         yield {"status": f"NLP/LLM processing {total_chunks} chunks in parallel...", "progress": 40}
         
@@ -203,6 +235,10 @@ def process_chapter_html(html: str, char_db: dict, enable_grammar: bool = False,
             yield {"status": f"Character Correction ({i+1}/{total_chunks})...", "progress": 40 + int((i/total_chunks)*50)}
             results[i] = correct_character_names(chunk_text, char_db)
             
+    if llm_errors:
+        reason = max(set(llm_errors), key=llm_errors.count)
+        yield {"warning": f"AI proofreading failed for {len(llm_errors)} of {total_chunks} parts, which show the original text: {reason}."}
+
     # Rebuild HTML with distinct lines
     final_html_parts = []
     for chunk in results:
