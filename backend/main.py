@@ -9,8 +9,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 from bs4 import BeautifulSoup
+from urllib.parse import urljoin
 from scraper import scrape_url
-from nlp import process_chapter_html, character_db
+from nlp import process_chapter_html, character_db, llm_problem, DEFAULT_LLM_MODEL
 
 app = FastAPI()
 
@@ -45,7 +46,7 @@ def scrape_and_process(req: ScrapeRequest):
         elif os.getenv("OPENROUTER_API_KEY"):
             req.llm_config.update({"api_key": os.getenv("OPENROUTER_API_KEY"), "model": "openrouter/openai/gpt-oss-120b:free", "enabled": True})
         elif os.getenv("OPENAI_API_KEY"):
-            req.llm_config.update({"api_key": os.getenv("OPENAI_API_KEY"), "model": "openai/gpt-4o", "enabled": True})
+            req.llm_config.update({"api_key": os.getenv("OPENAI_API_KEY"), "model": DEFAULT_LLM_MODEL, "enabled": True})
             
     def event_stream():
         cancel_event = threading.Event()
@@ -64,14 +65,19 @@ def scrape_and_process(req: ScrapeRequest):
                 yield f"data: {json.dumps({'status': 'Sanitizing and Parsing HTML...', 'progress': 30})}\n\n"
                 
                 for step in process_chapter_html(data["content_html"], db, req.enable_grammar, req.llm_config, lore_db, cancel_event=cancel_event):
-                    if isinstance(step, dict):
+                    if isinstance(step, dict) and "warning" in step:
+                        data["warning"] = step["warning"]  # stays with the chapter so the reader sees it
+                    elif isinstance(step, dict):
                         yield f"data: {json.dumps(step)}\n\n"
                     else:
                         data["content_html"] = step
                         
             yield f"data: {json.dumps({'status': 'Done', 'progress': 100, 'result': data})}\n\n"
         except GeneratorExit:
-            cancel_event.set()
+            raise
+        except Exception as e:
+            print(f"Processing error for {req.url}: {e!r}")
+            yield f"data: {json.dumps({'error': f'Could not process this chapter: {e}'})}\n\n"
         finally:
             cancel_event.set()
 
@@ -128,9 +134,15 @@ def get_toc(req: ScrapeRequest):
         else:
             # Fallback for generic sites
             chapters = []
+            seen = set()
             for a in soup.find_all('a'):
                 if a.has_attr('href') and 'chapter' in a['href'].lower():
-                    chapters.append({"title": a.text.strip(), "url": a['href']})
+                    chap_url = urljoin(req.url, a['href'])
+                    if not chap_url.startswith('http') or chap_url in seen:
+                        continue
+                    seen.add(chap_url)
+                    chap_title = a.text.strip() or chap_url.rstrip('/').split('/')[-1].replace('-', ' ').title()
+                    chapters.append({"title": chap_title, "url": chap_url})
             return {"novel_title": "Novel", "chapters": chapters}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -143,9 +155,9 @@ def extract_characters(req: ScrapeRequest):
         elif os.getenv("OPENROUTER_API_KEY"):
             req.llm_config.update({"api_key": os.getenv("OPENROUTER_API_KEY"), "model": "openrouter/openai/gpt-oss-120b:free", "enabled": True})
         elif os.getenv("OPENAI_API_KEY"):
-            req.llm_config.update({"api_key": os.getenv("OPENAI_API_KEY"), "model": "openai/gpt-4o", "enabled": True})
+            req.llm_config.update({"api_key": os.getenv("OPENAI_API_KEY"), "model": DEFAULT_LLM_MODEL, "enabled": True})
 
-    if not req.llm_config or not req.llm_config.get('api_key'):
+    if not req.llm_config or llm_problem(req.llm_config):
         raise HTTPException(status_code=400, detail="LLM API Key is required to extract characters from a Wiki.")
         
     url = req.url
@@ -210,12 +222,12 @@ def extract_characters(req: ScrapeRequest):
             
         import litellm, json
         kwargs = {
-            "model": req.llm_config.get('model', 'gpt-3.5-turbo'),
+            "model": req.llm_config.get('model') or DEFAULT_LLM_MODEL,
             "messages": [{
                 "role": "user", 
                 "content": f"Extract a list of characters and their aliases/monikers from the following wiki text. Return ONLY a raw, valid JSON object without any formatting blocks or markdown, where keys are the primary character names, and values are arrays of their aliases/monikers (e.g. {{\"Alice\": [\"Alise\", \"Alica\"], \"John Doe\": [\"Jon Doe\"]}}):\n\n{text}"
             }],
-            "api_key": req.llm_config['api_key'],
+            "api_key": req.llm_config.get('api_key') or None,
             "timeout": 120,
         }
         if req.llm_config.get('base_url'):
@@ -241,9 +253,9 @@ def extract_lore(req: ScrapeRequest):
         elif os.getenv("OPENROUTER_API_KEY"):
             req.llm_config.update({"api_key": os.getenv("OPENROUTER_API_KEY"), "model": "openrouter/openai/gpt-oss-120b:free", "enabled": True})
         elif os.getenv("OPENAI_API_KEY"):
-            req.llm_config.update({"api_key": os.getenv("OPENAI_API_KEY"), "model": "openai/gpt-4o", "enabled": True})
+            req.llm_config.update({"api_key": os.getenv("OPENAI_API_KEY"), "model": DEFAULT_LLM_MODEL, "enabled": True})
 
-    if not req.llm_config or not req.llm_config.get('api_key'):
+    if not req.llm_config or llm_problem(req.llm_config):
         raise HTTPException(status_code=400, detail="LLM API Key is required to extract lore.")
         
     try:
@@ -261,9 +273,9 @@ def extract_lore(req: ScrapeRequest):
         import json
         
         kwargs = {
-            "model": req.llm_config.get('model', 'openai/gpt-3.5-turbo'),
+            "model": req.llm_config.get('model') or DEFAULT_LLM_MODEL,
             "messages": [{"role": "user", "content": f"Extract unique, un-translated foreign terms, martial arts techniques, or specific locations from this novel chapter. Suggest genre-appropriate English translations for them (e.g. 'Jeukcheon' -> 'Crimson Heaven', not 'Red Sky'). Return ONLY a raw JSON dictionary mapping the original term to the suggested translation. Do NOT wrap in markdown blocks.\n\nText: {text_content}"}],
-            "api_key": req.llm_config['api_key'],
+            "api_key": req.llm_config.get('api_key') or None,
             "timeout": 120,
         }
         if req.llm_config.get('base_url'):

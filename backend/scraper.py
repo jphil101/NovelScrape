@@ -29,7 +29,7 @@ class NovelBinParser(SiteParser):
             first_chap = soup.select_one('#list-chapter a, .list-chapter a, ul.list-chapter a')
             if first_chap and first_chap.has_attr('href'):
                 return {"redirect": first_chap['href']}
-            content_html = "<p>Content not found.</p>"
+            return {"error": "No chapter text found on this page (the site may be blocking or rate-limiting requests).", "url": url}
             
         next_btn = soup.select_one('#next_chap, a[data-chapter-nav="next"]')
         next_url = next_btn['href'] if next_btn and next_btn.has_attr('href') and next_btn['href'] != 'javascript:void(0)' else None
@@ -52,7 +52,7 @@ class GenericParser(SiteParser):
         # Try to find the biggest container with paragraphs
         paragraphs = soup.find_all('p')
         if not paragraphs:
-            return {"title": "Unknown", "content_html": "<p>No text found.</p>", "next_url": None, "prev_url": None, "url": url}
+            return {"error": "No chapter text found on this page.", "url": url}
             
         # Very rough heuristic: group p tags by their parent
         parent_counts = {}
@@ -113,6 +113,9 @@ def scrape_url(url: str, _depth: int = 0, _seen: set = None) -> Dict[str, str]:
         
     data = parser.parse(html, url)
     
+    if data.get("error"):
+        return data
+
     if data.get("redirect"):
         redirect_url = data["redirect"]
         if not redirect_url.startswith('http'):
